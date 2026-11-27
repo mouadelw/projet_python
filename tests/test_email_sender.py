@@ -1,177 +1,122 @@
 import smtplib
 
-from database.db import get_session, session_scope
-from database.models import Email, EmailLog
-from services import email_sender, settings_service
+from database.db import get_session
+from database.models import SentEmail
+from services import email_sender
 
 
 class AcceptedSMTP:
     def __init__(self):
-        self.payload = None
+        self.message = None
 
-    def login(self, *_args):
-        return None
+    def ehlo(self):
+        return 250, b"ok"
 
-    def send_message(self, message, **_kwargs):
-        self.payload = message
+    def starttls(self, context):
+        return 220, b"ready"
+
+    def login(self, username, password):
+        return 235, b"authenticated"
+
+    def send_message(self, message):
+        self.message = message
         return {}
 
     def quit(self):
-        return None
+        return 221, b"bye"
 
 
-class RejectedSMTP(AcceptedSMTP):
-    def send_message(self, *_args, **_kwargs):
-        raise smtplib.SMTPRecipientsRefused({"person@example.com": (550, b"rejected")})
-
-
-def _configure_real_smtp(monkeypatch, client):
-    settings_service.set_settings(
-        {
-            "smtp_username": "sender@example.com",
-            "smtp_password": "test-secret",
-        }
-    )
-    monkeypatch.setattr(email_sender, "_smtp_connection", lambda _config: client)
-
-
-def test_mime_message_supports_html_attachment_and_hides_bcc():
-    message = email_sender.OutgoingMessage(
-        to=["person@example.com"],
-        cc=["copy@example.com"],
-        bcc=["private@example.com"],
-        subject="Hello",
-        body="<p>Hello</p>",
-        is_html=True,
-        attachments=[email_sender.OutgoingAttachment("notes.txt", "text/plain", b"notes")],
+def test_invalid_recipient_is_rejected_before_smtp(monkeypatch):
+    monkeypatch.setattr(
+        email_sender.smtplib,
+        "SMTP",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("SMTP must not be used")),
     )
 
-    mime = email_sender._build_mime(message, "sender@example.com")
-
-    assert mime["To"] == "person@example.com"
-    assert mime["Cc"] == "copy@example.com"
-    assert mime["Bcc"] is None
-    assert mime.is_multipart()
-    assert any(part.get_filename() == "notes.txt" for part in mime.walk())
-
-
-def test_invalid_cc_or_bcc_address_rejects_the_whole_send():
-    result = email_sender.send_messages(
-        [
-            email_sender.OutgoingMessage(
-                to=["person@example.com"],
-                cc=["not-an-address"],
-                subject="Invalid copy address",
-                body="Body",
-            )
-        ]
-    )
+    result = email_sender.send_email("not-an-address", "Hello", "Message")
 
     assert not result.success
-    assert "Adresse email invalide" in result.message
+    assert "recipient" in result.message.lower()
 
 
-def test_smtp_acceptance_is_the_only_path_to_sent_status(monkeypatch):
+def test_smtp_acceptance_saves_real_email_and_attachment(monkeypatch):
     client = AcceptedSMTP()
-    _configure_real_smtp(monkeypatch, client)
-    message = email_sender.OutgoingMessage(
-        to=["person@example.com"],
-        subject="Accepted",
-        body="Body",
-        from_address="alternate@example.com",
+    monkeypatch.setattr(email_sender, "get_smtp_settings", lambda: {
+        "host": "smtp.gmail.com",
+        "port": 587,
+        "username": "sender@gmail.com",
+        "password": "test-app-password",
+        "use_tls": True,
+        "use_ssl": False,
+    })
+    monkeypatch.setattr(email_sender.smtplib, "SMTP", lambda *_args, **_kwargs: client)
+
+    result = email_sender.send_email(
+        "recipient@example.test",
+        "Hello",
+        "Message body",
+        {"filename": "notes.txt", "content_type": "text/plain", "data": b"notes"},
     )
 
-    result = email_sender.send_messages([message])
-
-    assert result.success and result.sent_count == 1
+    assert result.success
+    assert client.message["To"] == "recipient@example.test"
+    assert any(part.get_filename() == "notes.txt" for part in client.message.walk())
     session = get_session()
     try:
-        email = session.query(Email).filter_by(subject="Accepted").one()
-        log = session.query(EmailLog).filter_by(email_id=email.id).one()
-        assert email.status == "sent"
-        assert log.status == "sent"
-        assert email.sender == "alternate@example.com"
-        assert "alternate@example.com" in client.payload["From"]
-        assert client.payload["Message-ID"]
+        saved = session.query(SentEmail).one()
+        assert saved.recipient == "recipient@example.test"
+        assert saved.subject == "Hello"
+        assert saved.body == "Message body"
+        assert saved.sent_at is not None
+        assert saved.status == "sent"
+        assert saved.is_demo is False
     finally:
         session.close()
 
 
-def test_smtp_rejection_is_recorded_as_failed(monkeypatch):
-    _configure_real_smtp(monkeypatch, RejectedSMTP())
+def test_smtp_refusal_does_not_save_a_sent_email(monkeypatch):
+    class RefusedSMTP(AcceptedSMTP):
+        def send_message(self, _message):
+            raise smtplib.SMTPRecipientsRefused(
+                {"recipient@example.test": (550, b"refused")}
+            )
 
-    result = email_sender.send_single("person@example.com", "Rejected", "Body")
+    monkeypatch.setattr(email_sender, "get_smtp_settings", lambda: {
+        "host": "smtp.gmail.com",
+        "port": 587,
+        "username": "sender@gmail.com",
+        "password": "test-app-password",
+        "use_tls": True,
+        "use_ssl": False,
+    })
+    monkeypatch.setattr(email_sender.smtplib, "SMTP", lambda *_args, **_kwargs: RefusedSMTP())
 
-    assert not result.success and result.failed_count == 1
-    session = get_session()
-    try:
-        assert session.query(Email).filter_by(subject="Rejected").count() == 0
-        log = session.query(EmailLog).filter_by(subject="Rejected").one()
-        assert log.email_id is None
-        assert log.status == "failed"
-        assert log.error_message
-    finally:
-        session.close()
-
-
-def test_smtp_authentication_failure_records_each_attempt(monkeypatch):
-    settings_service.set_settings(
-        {
-            "smtp_username": "sender@example.com",
-            "smtp_password": "test-secret",
-        }
-    )
-
-    def reject_auth(_config):
-        raise smtplib.SMTPAuthenticationError(535, b"credentials rejected")
-
-    monkeypatch.setattr(email_sender, "_smtp_connection", reject_auth)
-
-    result = email_sender.send_single("person@example.com", "Auth failure", "Body")
-
-    assert not result.success and result.failed_count == 1
-    session = get_session()
-    try:
-        assert session.query(Email).filter_by(subject="Auth failure").count() == 0
-        log = session.query(EmailLog).filter_by(subject="Auth failure").one()
-        assert log.email_id is None
-        assert log.status == "failed"
-        assert "Authentification" in result.message
-    finally:
-        session.close()
-
-
-def test_smtp_connection_failure_is_logged_without_creating_sent_email(monkeypatch):
-    settings_service.set_settings(
-        {"smtp_username": "sender@example.com", "smtp_password": "test-secret"}
-    )
-
-    def fail_connect(_config):
-        raise OSError("network unavailable")
-
-    monkeypatch.setattr(email_sender, "_smtp_connection", fail_connect)
-    result = email_sender.send_single("person@example.com", "Connection failure", "Body")
+    result = email_sender.send_email("recipient@example.test", "Hello", "Message")
 
     assert not result.success
-    assert "OSError" in result.message
     session = get_session()
     try:
-        assert session.query(Email).filter_by(subject="Connection failure").count() == 0
-        log = session.query(EmailLog).filter_by(subject="Connection failure").one()
-        assert log.status == "failed" and log.email_id is None
-        assert "network unavailable" not in result.message
+        assert session.query(SentEmail).count() == 0
     finally:
         session.close()
 
 
-def test_missing_smtp_credentials_never_fall_back_to_simulated_success():
-    result = email_sender.send_single("person@example.com", "No credentials", "Body")
+def test_missing_gmail_credentials_never_attempt_smtp(monkeypatch):
+    monkeypatch.setattr(email_sender, "get_smtp_settings", lambda: {
+        "host": "smtp.gmail.com",
+        "port": 587,
+        "username": "",
+        "password": "",
+        "use_tls": True,
+        "use_ssl": False,
+    })
+    monkeypatch.setattr(
+        email_sender.smtplib,
+        "SMTP",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("SMTP must not be used")),
+    )
+
+    result = email_sender.send_email("recipient@example.test", "Hello", "Message")
 
     assert not result.success
-    assert result.sent_count == 0
-    assert not hasattr(result, "demo")
-    session = get_session()
-    try:
-        assert session.query(Email).filter_by(subject="No credentials").count() == 0
-    finally:
-        session.close()
+    assert "configuration" in result.message.lower()

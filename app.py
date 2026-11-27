@@ -1,82 +1,37 @@
-"""Point d'entrée MailFlow — Flask + Dash.
-
-Lancement :
-    .venv/bin/python app.py
-
-Le serveur Flask sert l'application Dash sur toutes les routes : l'accès direct
-à /compose, /inbox, etc. fonctionne donc sans 404.
-"""
-
-from __future__ import annotations
-
 import dash
+from flask import Flask
 
-from callbacks import (
-    archive_callbacks,
-    automation_callbacks,
-    compose_callbacks,
-    dashboard_callbacks,
-    filters_callbacks,
-    inbox_callbacks,
-    navigation_callbacks,
-    settings_callbacks,
-    statistics_callbacks,
-)
+from callbacks import navigation, send_email
 from config import config
 from database.db import init_db
-from database.migrations import remove_legacy_demo_records
+from database.migrations import migrate_legacy_sent_emails
 from layouts import main_layout
-from services.email_archiver import ensure_default_categories
+from services.dashboard_service import ensure_demo_data
 
-# ---------------------------------------------------------------------------
-# Initialisation base de données
-# ---------------------------------------------------------------------------
-init_db()
-remove_legacy_demo_records()
-ensure_default_categories()
+engine = init_db()
+migrate_legacy_sent_emails(engine)
+ensure_demo_data()
 
-
-# ---------------------------------------------------------------------------
-# Application Dash
-# ---------------------------------------------------------------------------
 app = dash.Dash(
     __name__,
-    title="MailFlow — Email Automation & Analytics",
+    title="MailFlow",
     update_title=None,
     suppress_callback_exceptions=True,
-    meta_tags=[
-        {"name": "viewport", "content": "width=device-width, initial-scale=1"},
-        {"name": "description", "content": "MailFlow — tableau de bord d'automatisation et d'analyse d'emails."},
-    ],
+    meta_tags=[{"name": "viewport", "content": "width=device-width, initial-scale=1"}],
 )
-app.config.suppress_callback_exceptions = True
 app.layout = main_layout.layout()
-app.validation_layout = main_layout.layout()
+app.server.config["MAX_CONTENT_LENGTH"] = config.MAX_ATTACHMENT_BYTES * 4 // 3 + 1024 * 1024
 
-# Enregistrement de tous les callbacks.
-navigation_callbacks.register(app)
-dashboard_callbacks.register(app)
-compose_callbacks.register(app)
-inbox_callbacks.register(app)
-filters_callbacks.register(app)
-automation_callbacks.register(app)
-archive_callbacks.register(app)
-statistics_callbacks.register(app)
-settings_callbacks.register(app)
 
-server = app.server
-server.config["SECRET_KEY"] = config.SECRET_KEY
-server.config["MAX_CONTENT_LENGTH"] = config.MAX_CONTENT_LENGTH
-
-@app.server.route("/health")
+@app.server.get("/health")
 def health():
-    return {"status": "ok", "app": config.APP_NAME}
+    return {"status": "ok"}
+
+
+navigation.register(app)
+send_email.register(app)
+server: Flask = app.server
 
 
 if __name__ == "__main__":
-    app.run(
-        host=config.HOST,
-        port=config.PORT,
-        debug=config.DEBUG,
-        use_reloader=False,
-    )
+    app.run(host=config.HOST, port=config.PORT, debug=False, use_reloader=False)

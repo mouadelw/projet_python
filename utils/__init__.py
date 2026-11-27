@@ -1,1 +1,0 @@
-"""Utilitaires transverses de MailFlow."""

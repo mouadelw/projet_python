@@ -1,50 +1,71 @@
-"""Migrations de compatibilité non destructives pour les anciennes versions."""
-
 from __future__ import annotations
 
-from database.db import session_scope
-from database.models import AlertEvent, AutomationRun, Email, EmailAccount, EmailLog, Setting
+import json
+from datetime import datetime
+
+from sqlalchemy import inspect, text
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session
+
+from database.db import get_engine
+from database.models import SentEmail
 
 
-def remove_legacy_demo_records() -> int:
-    """Retire uniquement les enregistrements explicitement marqués comme synthétiques.
+def migrate_legacy_sent_emails(engine: Engine | None = None) -> int:
+    engine = engine or get_engine()
+    inspector = inspect(engine)
+    if "emails" not in inspector.get_table_names():
+        return 0
 
-    Les emails réels, leurs règles et les réglages Gmail ne sont pas supprimés.
-    Retourne le nombre d'emails synthétiques retirés.
-    """
-    removed = 0
-    with session_scope() as session:
-        demo_ids = [
-            email_id
-            for (email_id,) in session.query(Email.id).filter(Email.is_demo.is_(True)).all()
-        ]
-        if demo_ids:
-            session.query(AlertEvent).filter(AlertEvent.email_id.in_(demo_ids)).delete(
-                synchronize_session=False
+    columns = {column["name"] for column in inspector.get_columns("emails")}
+    required = {"id", "recipients", "subject", "body_text", "sent_at", "direction", "status"}
+    if not required.issubset(columns):
+        return 0
+
+    selected = ["id", "recipients", "subject", "body_text", "sent_at"]
+    demo_filter = " AND is_demo = 0" if "is_demo" in columns else ""
+    statement = text(
+        "SELECT "
+        + ", ".join(selected)
+        + " FROM emails WHERE direction = 'sent' AND status = 'sent'"
+        + demo_filter
+    )
+    with engine.connect() as connection:
+        rows = connection.execute(statement).mappings().all()
+
+    migrated = 0
+    with Session(engine, expire_on_commit=False) as session:
+        for row in rows:
+            if session.get(SentEmail, row["id"]) is not None:
+                continue
+            recipients = row["recipients"]
+            if isinstance(recipients, str):
+                try:
+                    recipients = json.loads(recipients)
+                except json.JSONDecodeError:
+                    recipients = [recipients]
+            if not isinstance(recipients, list):
+                recipients = []
+            recipient = ", ".join(str(value) for value in recipients if value)
+            if not recipient:
+                continue
+            sent_at = row["sent_at"]
+            if isinstance(sent_at, str):
+                try:
+                    sent_at = datetime.fromisoformat(sent_at)
+                except ValueError:
+                    sent_at = None
+            session.add(
+                SentEmail(
+                    id=row["id"],
+                    recipient=recipient,
+                    subject=row["subject"] or "",
+                    body=row["body_text"] or "",
+                    sent_at=sent_at,
+                    status="sent",
+                    is_demo=False,
+                )
             )
-            session.query(EmailLog).filter(EmailLog.email_id.in_(demo_ids)).delete(
-                synchronize_session=False
-            )
-            removed = (
-                session.query(Email)
-                .filter(Email.id.in_(demo_ids), Email.is_demo.is_(True))
-                .delete(synchronize_session=False)
-            )
-
-        # Nettoie aussi les anciennes lignes simulées qui ne sont pas rattachées
-        # à un email (ex. un refus d'authentification enregistré par l'ancien mode).
-        session.query(EmailLog).filter(EmailLog.mode == "demo").delete(synchronize_session=False)
-        session.query(AlertEvent).filter(AlertEvent.status == "simulated").delete(
-            synchronize_session=False
-        )
-        session.query(AutomationRun).filter(
-            AutomationRun.detail.ilike("%démonstration%")
-        ).delete(synchronize_session=False)
-        session.query(EmailAccount).filter(EmailAccount.provider == "demo").delete(
-            synchronize_session=False
-        )
-        session.query(Setting).filter(Setting.key == "demo_mode").delete(synchronize_session=False)
-        session.query(Setting).filter(
-            Setting.key == "default_account", Setting.value == ""
-        ).delete(synchronize_session=False)
-    return removed
+            migrated += 1
+        session.commit()
+    return migrated

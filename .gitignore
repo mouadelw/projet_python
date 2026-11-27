@@ -1,15 +1,11 @@
-# Python
-__pycache__/
-*.py[cod]
-*.pyo
 .venv/
 venv/
 env/
+__pycache__/
+*.py[cod]
 .pytest_cache/
 .coverage
 htmlcov/
-
-# Configuration locale et secrets
 .env
 .env.*
 !.env.example
@@ -20,8 +16,6 @@ instance/*.db-wal
 instance/*.db-shm
 uploads/*
 !uploads/.gitkeep
-
-# Divers
 .DS_Store
 *.log
 .vscode/
