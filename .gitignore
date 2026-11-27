@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Configuration locale et secrets
+.env
+.env.*
+!.env.example
+instance/.fernet.key
+instance/.flask_secret
+instance/*.db
+instance/*.db-wal
+instance/*.db-shm
+uploads/*
+!uploads/.gitkeep
+
+# Divers
+.DS_Store
+*.log
+.vscode/
+.idea/
